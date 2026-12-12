@@ -32,16 +32,16 @@ constexpr size_t kMaxPathBuffer = 1024;
 constexpr size_t kMaxIatPatches = 1024;
 
 const BYTE kExpectedOpenPrologue[kPatchLength] = {
-    0x53,                   // push ebx
-    0x31, 0xDB,             // xor ebx, ebx
-    0xE8, 0xB4, 0xFF, 0xFF, 0xFF // call 0x6972E0
+    0x53,
+    0x31, 0xDB,
+    0xE8, 0xB4, 0xFF, 0xFF, 0xFF
 };
 
 const BYTE kExpectedOpenCallerSetup[] = {
-    0x89, 0xC2,             // mov edx, eax (save mode returned by string accessor)
-    0x89, 0xF0,             // mov eax, esi (load filename string object)
-    0xE8, 0x33, 0x53, 0x03, 0x00, // call 0x695B53 (filename c-string accessor)
-    0xE8, 0xFF, 0x6A, 0x03, 0x00  // call 0x697324 (file open)
+    0x89, 0xC2,
+    0x89, 0xF0,
+    0xE8, 0x33, 0x53, 0x03, 0x00,
+    0xE8, 0xFF, 0x6A, 0x03, 0x00
 };
 volatile LONG gOpenTraceCount = 0;
 volatile LONG gStartupReadyWaitTraceCount = 0;
@@ -93,7 +93,7 @@ char gIniPath[MAX_PATH]{};
 char gLogPath[MAX_PATH]{};
 std::vector<ModEntry> gMods;
 size_t gModCount = 0;
-volatile LONG gModsState = 0; // 0 = not started, 1 = loading, 2 = ready
+volatile LONG gModsState = 0;
 HANDLE gAsiStartupEvent = nullptr;
 HANDLE gModsReadyEvent = nullptr;
 bool gEnabled = true;
@@ -117,6 +117,113 @@ CRITICAL_SECTION gEditorMergeLock{};
 bool gEditorMergeLockInitialized = false;
 std::vector<char> gMergedEditorCategoryData[3];
 bool gMergedEditorCategoryReady[3]{};
+DWORD gNativeCatPhysicalOpenTls = TLS_OUT_OF_INDEXES;
+DWORD gNativeCatBinaryModeTls = TLS_OUT_OF_INDEXES;
+DWORD gNativeCatCaptureTls = TLS_OUT_OF_INDEXES;
+struct NativeEditorCategoryCapture
+{
+    DWORD countLineStart = 0;
+    DWORD bodyOffset = 0;
+    DWORD bodyEnd = 0;
+    DWORD countFlag = 0;
+    DWORD bodyFlag = 0;
+    DWORD endFlag = 0;
+    DWORD countHandle = 0;
+    DWORD bodyHandle = 0;
+    DWORD endHandle = 0;
+    DWORD countTell = 0xFFFFFFFFu;
+    DWORD bodyTell = 0xFFFFFFFFu;
+    DWORD endTell = 0xFFFFFFFFu;
+    DWORD countCalls = 0;
+    DWORD bodyCalls = 0;
+    DWORD endCalls = 0;
+    DWORD physicalOpenOverrideHits = 0;
+    DWORD binaryModeOverrideHits = 0;
+    DWORD openFlagBefore = 0;
+    DWORD fileHandleBefore = 0;
+    DWORD openFlagAfter = 0;
+    DWORD fileHandleAfter = 0;
+    char physicalPath[MAX_PATH]{};
+    DWORD gameOpenCalls = 0;
+    DWORD gameOpenResult = 0;
+    DWORD win32OpenCalls = 0;
+    DWORD win32OpenHandle = 0;
+    DWORD win32OpenError = 0;
+};
+
+volatile LONG gNativeCatCountHookTotal = 0;
+volatile LONG gNativeCatBodyHookTotal = 0;
+volatile LONG gNativeCatEndHookTotal = 0;
+volatile LONG gNativeCatCaptureOrphanTotal = 0;
+DWORD gEditorCategoryMergeGuardTls = TLS_OUT_OF_INDEXES;
+BYTE gSavedNativeCatCountLineCall[5]{};
+BYTE gSavedNativeCatBodyOffsetCall[5]{};
+BYTE gSavedNativeCatCloseCall[5]{};
+BYTE* gNativeCatCountLineCallSite = nullptr;
+BYTE* gNativeCatBodyOffsetCallSite = nullptr;
+BYTE* gNativeCatCloseCallSite = nullptr;
+bool gNativeCatCloseHookInstalled = false;
+BYTE gSavedEditorCategorySwitchCapacityCall[5]{};
+BYTE* gEditorCategorySwitchCapacityCallSite = nullptr;
+bool gEditorCategorySwitchCapacityHookInstalled = false;
+volatile LONG gEditorCategorySwitchCapacityHookCalls = 0;
+
+class ScopedEditorCategoryMergeGuard
+{
+public:
+    ScopedEditorCategoryMergeGuard()
+    {
+        if (gEditorCategoryMergeGuardTls == TLS_OUT_OF_INDEXES)
+            return;
+
+        previousValue_ = TlsGetValue(gEditorCategoryMergeGuardTls);
+        if (previousValue_ != nullptr)
+            return;
+
+        active_ = TlsSetValue(gEditorCategoryMergeGuardTls, reinterpret_cast<void*>(1)) != FALSE;
+    }
+
+    ~ScopedEditorCategoryMergeGuard()
+    {
+        if (active_ && gEditorCategoryMergeGuardTls != TLS_OUT_OF_INDEXES)
+            TlsSetValue(gEditorCategoryMergeGuardTls, previousValue_);
+    }
+
+    bool Entered() const { return active_; }
+
+private:
+    void* previousValue_ = nullptr;
+    bool active_ = false;
+};
+
+bool IsSameNormalizedPath(const char* left, const char* right);
+
+extern "C" const char* __cdecl GetNativeCatPhysicalOpenOverride()
+{
+    if (gNativeCatPhysicalOpenTls == TLS_OUT_OF_INDEXES)
+        return nullptr;
+    return static_cast<const char*>(TlsGetValue(gNativeCatPhysicalOpenTls));
+}
+
+extern "C" const char* __cdecl GetNativeCatOpenModeOverride(const char* filename)
+{
+    const char* const nativeCatPhysicalPath = GetNativeCatPhysicalOpenOverride();
+    if (!nativeCatPhysicalPath || !filename ||
+        !IsSameNormalizedPath(filename, nativeCatPhysicalPath) ||
+        gNativeCatBinaryModeTls == TLS_OUT_OF_INDEXES ||
+        TlsGetValue(gNativeCatBinaryModeTls) == nullptr)
+        return nullptr;
+    if (gNativeCatCaptureTls != TLS_OUT_OF_INDEXES)
+    {
+        NativeEditorCategoryCapture* const capture =
+            static_cast<NativeEditorCategoryCapture*>(TlsGetValue(gNativeCatCaptureTls));
+        if (capture)
+            ++capture->binaryModeOverrideHits;
+        else
+            InterlockedIncrement(&gNativeCatCaptureOrphanTotal);
+    }
+    return "rb";
+}
 
 FindFirstFileAFn gRealFindFirstFileA = nullptr;
 FindNextFileAFn gRealFindNextFileA = nullptr;
@@ -186,6 +293,20 @@ bool IsSameOrChildPath(const char* path, const char* root)
 
 bool CopyString(char* destination, size_t destinationSize, const char* source);
 bool BuildFullPath(const char* input, char* output, size_t outputSize);
+
+bool IsSameNormalizedPath(const char* left, const char* right)
+{
+    if (!left || !right || !left[0] || !right[0])
+        return false;
+    char normalizedLeft[kMaxPathBuffer]{};
+    char normalizedRight[kMaxPathBuffer]{};
+    if (!CopyString(normalizedLeft, sizeof(normalizedLeft), left) ||
+        !CopyString(normalizedRight, sizeof(normalizedRight), right))
+        return false;
+    NormalizeSlashes(normalizedLeft);
+    NormalizeSlashes(normalizedRight);
+    return _stricmp(normalizedLeft, normalizedRight) == 0;
+}
 
 bool DirectoryExistsInGameOrMods(const char* absolutePath);
 bool RootRelativeResourceExists(const char* absolutePath);
@@ -732,6 +853,12 @@ int GetEditorCategoryIndex(const char* relative)
     char canonical[MAX_PATH]{};
     return ResolveEditorCategoryRelative(relative, canonical, sizeof(canonical));
 }
+int GetNativeEditorCategoryIndex(int cacheIndex)
+{
+    if (cacheIndex == 1) return 2;
+    if (cacheIndex == 2) return 1;
+    return cacheIndex == 0 ? 0 : -1;
+}
 
 bool ReadNativeFile(const char* path, std::vector<char>& contents)
 {
@@ -769,132 +896,576 @@ bool ReadNativeFile(const char* path, std::vector<char>& contents)
     CloseHandle(file);
     return true;
 }
+constexpr DWORD kGameEditorCategoryParser = 0x004DB530;
+constexpr DWORD kGameFileClose = 0x00660970;
+constexpr DWORD kGameFileTell = 0x00660A90;
+constexpr DWORD kEditorCategorySwitchCapacityCall = 0x004E56C6;
+constexpr DWORD kGameFileObjectTell = 0x0069AFF0;
+constexpr DWORD kGameFileOpenFlag = 0x007DF0E0;
+constexpr DWORD kGameFileHandle = 0x007DF0F4;
+constexpr DWORD kGameEditorCategoryCountLineCall = 0x004DB5DF;
+constexpr DWORD kGameEditorCategoryBodyOffsetCall = 0x004DB5E4;
+constexpr DWORD kGameEditorCategoryCloseCall = 0x004DB66C;
 
-bool ParseEditorCategoryDocument(const std::vector<char>& source,
-                                 unsigned short& setCount,
-                                 size_t& countLineStart,
-                                 size_t& bodyOffset,
-                                 const char** failureReason = nullptr)
+using GameTellFn = DWORD (__cdecl*)();
+using GameFileCloseFn = unsigned int (__cdecl*)();
+
+bool CreateGameString(int storage[4], const char* value)
+{
+    if (!storage || !value)
+        return false;
+    std::memset(storage, 0, sizeof(int) * 4);
+    const char* source = value;
+    __asm
+    {
+        mov eax, storage
+        mov edx, source
+        mov ebx, 0FFFFFFFFh
+        mov ecx, 0069586Ch
+        call ecx
+    }
+    return storage[0] != 0;
+}
+
+void ReleaseGameString(int storage[4])
+{
+    __asm
+    {
+        mov eax, storage
+        xor edx, edx
+        mov ecx, 006959C9h
+        call ecx
+    }
+}
+
+DWORD GameFileTell()
+{
+    const auto tell = reinterpret_cast<GameTellFn>(kGameFileTell);
+    return tell();
+}
+
+DWORD GameFileObjectTell(DWORD fileObject)
+{
+    if (!fileObject)
+        return 0xFFFFFFFFu;
+
+    DWORD result = 0xFFFFFFFFu;
+    __try
+    {
+        __asm
+        {
+            mov eax, fileObject
+            mov ecx, 069AFF0h
+            call ecx
+            mov result, eax
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        result = 0xFFFFFFFFu;
+    }
+    return result;
+}
+
+void CloseGameReadOnlyFile()
+{
+    const auto closeFile = reinterpret_cast<GameFileCloseFn>(kGameFileClose);
+    closeFile();
+}
+
+extern "C" void __cdecl CaptureNativeEditorCategoryCountLineStart()
+{
+    InterlockedIncrement(&gNativeCatCountHookTotal);
+    if (gNativeCatCaptureTls == TLS_OUT_OF_INDEXES)
+    {
+        InterlockedIncrement(&gNativeCatCaptureOrphanTotal);
+        return;
+    }
+    NativeEditorCategoryCapture* const capture =
+        static_cast<NativeEditorCategoryCapture*>(TlsGetValue(gNativeCatCaptureTls));
+    if (!capture)
+    {
+        InterlockedIncrement(&gNativeCatCaptureOrphanTotal);
+        return;
+    }
+    ++capture->countCalls;
+    capture->countFlag = *reinterpret_cast<volatile BYTE*>(kGameFileOpenFlag);
+    capture->countHandle = *reinterpret_cast<volatile DWORD*>(kGameFileHandle);
+    capture->countTell = capture->gameOpenResult
+        ? GameFileObjectTell(capture->gameOpenResult)
+        : ((capture->countFlag && capture->countHandle) ? GameFileTell() : 0xFFFFFFFFu);
+    capture->countLineStart = capture->countTell;
+}
+
+extern "C" void __cdecl CaptureNativeEditorCategoryBodyOffset()
+{
+    InterlockedIncrement(&gNativeCatBodyHookTotal);
+    if (gNativeCatCaptureTls == TLS_OUT_OF_INDEXES)
+    {
+        InterlockedIncrement(&gNativeCatCaptureOrphanTotal);
+        return;
+    }
+    NativeEditorCategoryCapture* const capture =
+        static_cast<NativeEditorCategoryCapture*>(TlsGetValue(gNativeCatCaptureTls));
+    if (!capture)
+    {
+        InterlockedIncrement(&gNativeCatCaptureOrphanTotal);
+        return;
+    }
+    ++capture->bodyCalls;
+    capture->bodyFlag = *reinterpret_cast<volatile BYTE*>(kGameFileOpenFlag);
+    capture->bodyHandle = *reinterpret_cast<volatile DWORD*>(kGameFileHandle);
+    capture->bodyTell = capture->gameOpenResult
+        ? GameFileObjectTell(capture->gameOpenResult)
+        : ((capture->bodyFlag && capture->bodyHandle) ? GameFileTell() : 0xFFFFFFFFu);
+    capture->bodyOffset = capture->bodyTell;
+}
+
+extern "C" void __cdecl CaptureNativeEditorCategoryBodyEnd()
+{
+    InterlockedIncrement(&gNativeCatEndHookTotal);
+    if (gNativeCatCaptureTls == TLS_OUT_OF_INDEXES)
+    {
+        InterlockedIncrement(&gNativeCatCaptureOrphanTotal);
+        return;
+    }
+    NativeEditorCategoryCapture* const capture =
+        static_cast<NativeEditorCategoryCapture*>(TlsGetValue(gNativeCatCaptureTls));
+    if (!capture)
+    {
+        InterlockedIncrement(&gNativeCatCaptureOrphanTotal);
+        return;
+    }
+    ++capture->endCalls;
+    capture->endFlag = *reinterpret_cast<volatile BYTE*>(kGameFileOpenFlag);
+    capture->endHandle = *reinterpret_cast<volatile DWORD*>(kGameFileHandle);
+    capture->endTell = capture->gameOpenResult
+        ? GameFileObjectTell(capture->gameOpenResult)
+        : ((capture->endFlag && capture->endHandle) ? GameFileTell() : 0xFFFFFFFFu);
+    capture->bodyEnd = capture->endTell;
+}
+extern "C" __declspec(naked) void NativeEditorCategoryCountLineCaptureHook()
+{
+    __asm
+    {
+        pushfd
+        pushad
+        call CaptureNativeEditorCategoryCountLineStart
+        popad
+        popfd
+        push 00661200h
+        retn
+    }
+}
+
+extern "C" __declspec(naked) void NativeEditorCategoryBodyOffsetCaptureHook()
+{
+    __asm
+    {
+        pushfd
+        pushad
+        call CaptureNativeEditorCategoryBodyOffset
+        popad
+        popfd
+        push 006960F0h
+        retn
+    }
+}
+
+extern "C" __declspec(naked) void NativeEditorCategoryCloseCaptureHook()
+{
+    __asm
+    {
+        pushfd
+        pushad
+        call CaptureNativeEditorCategoryBodyEnd
+        popad
+        popfd
+        push 00660970h
+        retn
+    }
+}
+
+void RecordEditorCategorySwitchCapacity(int category, int capacity)
+{
+    const LONG call = InterlockedIncrement(&gEditorCategorySwitchCapacityHookCalls);
+    if (call <= 64)
+        LogMessage("[EDITOR-SWITCH-CAPACITY] call=%ld category=%d allocated=%d",
+                   call, category, capacity);
+}
+
+extern "C" __declspec(naked) void EditorCategorySwitchCapacityHook()
+{
+    __asm
+    {
+        push ebx
+        push edi
+        push ebp
+        mov eax, dword ptr [esp+70h]
+        mov eax, dword ptr [eax+4]
+        movsx edx, byte ptr [esp+74h]
+        mov ecx, 004DCA30h
+        call ecx
+        movsx edx, ax
+        cmp edx, 1
+        jge capacity_ready
+        mov edx, 1
+
+    capacity_ready:
+        mov ebx, edx
+        movsx ecx, byte ptr [esp+74h]
+        push ebx
+        push ecx
+        call RecordEditorCategorySwitchCapacity
+        add esp, 8
+        mov edx, ebx
+        mov eax, dword ptr ds:[007A9184h]
+        mov ecx, 004B2790h
+        call ecx
+        xor esi, esi
+        pop ebp
+        pop edi
+        pop ebx
+        ret
+    }
+}
+
+bool InstallNativeCallSiteHook(HMODULE exeModule, DWORD address,
+                                const BYTE expected[5], void* hook,
+                                BYTE saved[5], BYTE** installedSite,
+                                const char* label)
+{
+    if (!exeModule || !expected || !hook || !saved || !installedSite)
+        return false;
+    BYTE* const site = reinterpret_cast<BYTE*>(exeModule) + (address - kPreferredImageBase);
+    if (std::memcmp(site, expected, 5) != 0)
+    {
+        ForceLog("[HOOK] %s callsite mismatch at 0x%08lX; hook disabled",
+                 label, address);
+        return false;
+    }
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProtect))
+    {
+        ForceLog("[HOOK] VirtualProtect failed for %s hook, error=%lu",
+                 label, GetLastError());
+        return false;
+    }
+
+    std::memcpy(saved, site, 5);
+    const DWORD hookAddress = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(hook));
+    const DWORD relative = hookAddress - (static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(site)) + 5);
+    site[0] = 0xE8;
+    std::memcpy(site + 1, &relative, sizeof(relative));
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    DWORD ignoredProtect = 0;
+    VirtualProtect(site, 5, oldProtect, &ignoredProtect);
+    *installedSite = site;
+    return true;
+}
+
+void RestoreNativeCallSiteHook(BYTE** installedSite, BYTE saved[5])
+{
+    if (!installedSite || !*installedSite)
+        return;
+    DWORD oldProtect = 0;
+    if (VirtualProtect(*installedSite, 5, PAGE_EXECUTE_READWRITE, &oldProtect))
+    {
+        std::memcpy(*installedSite, saved, 5);
+        FlushInstructionCache(GetCurrentProcess(), *installedSite, 5);
+        DWORD ignoredProtect = 0;
+        VirtualProtect(*installedSite, 5, oldProtect, &ignoredProtect);
+    }
+    *installedSite = nullptr;
+}
+
+bool InstallNativeEditorCategoryCaptureHook(HMODULE exeModule)
+{
+    if (gNativeCatCloseHookInstalled)
+        return true;
+    if (!exeModule)
+        return false;
+
+    const BYTE countLineExpected[5] = { 0xE8, 0x1C, 0x5C, 0x18, 0x00 };
+    const BYTE bodyOffsetExpected[5] = { 0xE8, 0x07, 0xAB, 0x1B, 0x00 };
+    const BYTE closeExpected[5] = { 0xE8, 0xFF, 0x52, 0x18, 0x00 };
+
+    if (!InstallNativeCallSiteHook(exeModule, kGameEditorCategoryCountLineCall,
+                                   countLineExpected,
+                                   reinterpret_cast<void*>(&NativeEditorCategoryCountLineCaptureHook),
+                                   gSavedNativeCatCountLineCall, &gNativeCatCountLineCallSite,
+                                   "count-line"))
+        return false;
+    if (!InstallNativeCallSiteHook(exeModule, kGameEditorCategoryBodyOffsetCall,
+                                   bodyOffsetExpected,
+                                   reinterpret_cast<void*>(&NativeEditorCategoryBodyOffsetCaptureHook),
+                                   gSavedNativeCatBodyOffsetCall, &gNativeCatBodyOffsetCallSite,
+                                   "body-offset"))
+    {
+        RestoreNativeCallSiteHook(&gNativeCatCountLineCallSite, gSavedNativeCatCountLineCall);
+        return false;
+    }
+    if (!InstallNativeCallSiteHook(exeModule, kGameEditorCategoryCloseCall,
+                                   closeExpected,
+                                   reinterpret_cast<void*>(&NativeEditorCategoryCloseCaptureHook),
+                                   gSavedNativeCatCloseCall, &gNativeCatCloseCallSite,
+                                   "close"))
+    {
+        RestoreNativeCallSiteHook(&gNativeCatBodyOffsetCallSite, gSavedNativeCatBodyOffsetCall);
+        RestoreNativeCallSiteHook(&gNativeCatCountLineCallSite, gSavedNativeCatCountLineCall);
+        return false;
+    }
+
+    gNativeCatCloseHookInstalled = true;
+    ForceLog("[EDITOR-CAT] native parser framing hooks installed count=0x%08lX body=0x%08lX close=0x%08lX",
+             kGameEditorCategoryCountLineCall,
+             kGameEditorCategoryBodyOffsetCall,
+             kGameEditorCategoryCloseCall);
+    return true;
+}
+
+void RestoreNativeEditorCategoryCaptureHook()
+{
+    if (!gNativeCatCloseHookInstalled && !gNativeCatCloseCallSite &&
+        !gNativeCatBodyOffsetCallSite && !gNativeCatCountLineCallSite)
+        return;
+    RestoreNativeCallSiteHook(&gNativeCatCloseCallSite, gSavedNativeCatCloseCall);
+    RestoreNativeCallSiteHook(&gNativeCatBodyOffsetCallSite, gSavedNativeCatBodyOffsetCall);
+    RestoreNativeCallSiteHook(&gNativeCatCountLineCallSite, gSavedNativeCatCountLineCall);
+    gNativeCatCloseHookInstalled = false;
+}
+
+bool InstallEditorCategorySwitchCapacityHook(HMODULE exeModule)
+{
+    if (gEditorCategorySwitchCapacityHookInstalled)
+        return true;
+    const BYTE expected[5] = { 0xE8, 0xC5, 0xD0, 0xFC, 0xFF };
+    if (!InstallNativeCallSiteHook(exeModule, kEditorCategorySwitchCapacityCall,
+                                   expected,
+                                   reinterpret_cast<void*>(&EditorCategorySwitchCapacityHook),
+                                   gSavedEditorCategorySwitchCapacityCall,
+                                   &gEditorCategorySwitchCapacityCallSite,
+                                   "editor-category-switch-capacity"))
+        return false;
+
+    gEditorCategorySwitchCapacityHookInstalled = true;
+    ForceLog("[EDITOR-SWITCH-CAPACITY] dynamic category-list allocation hook installed at 0x%08lX",
+             kEditorCategorySwitchCapacityCall);
+    return true;
+}
+
+void RestoreEditorCategorySwitchCapacityHook()
+{
+    if (!gEditorCategorySwitchCapacityHookInstalled && !gEditorCategorySwitchCapacityCallSite)
+        return;
+    RestoreNativeCallSiteHook(&gEditorCategorySwitchCapacityCallSite,
+                              gSavedEditorCategorySwitchCapacityCall);
+    gEditorCategorySwitchCapacityHookInstalled = false;
+}
+
+bool InvokeNativeEditorCategoryParser(int manager[5], int categoryIndex, int fileNameString[4])
+{
+    __try
+    {
+        __asm
+        {
+            mov eax, manager
+            mov edx, categoryIndex
+            mov ebx, fileNameString
+            mov ecx, 004DB530h
+            call ecx
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+void DestroyNativeEditorCategoryManager(int manager[5])
+{
+    __try
+    {
+        __asm
+        {
+            mov eax, manager
+            mov ecx, 004DB450h
+            call ecx
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        ForceLog("[EDITOR-CAT] native scratch category manager cleanup raised an exception");
+    }
+}
+bool ParseNativeEditorCategoryLayout(const char* physicalPath,
+                                    int categoryIndex,
+                                    const std::vector<char>& rawSource,
+                                    unsigned short& setCount,
+                                    size_t& countLineStart,
+                                    size_t& bodyOffset,
+                                    size_t& bodyEnd,
+                                    const char** failureReason = nullptr)
 {
     setCount = 0;
     countLineStart = 0;
     bodyOffset = 0;
+    bodyEnd = 0;
     if (failureReason)
-        *failureReason = "unknown";
-    if (source.empty())
+        *failureReason = "unknown native CAT parser error";
+
+    if (!physicalPath || !physicalPath[0] || rawSource.empty() ||
+        categoryIndex < 0 || categoryIndex >= 3)
     {
-        if (failureReason) *failureReason = "empty file";
+        if (failureReason) *failureReason = "empty CAT path/source or invalid category index";
+        return false;
+    }
+    if (!gNativeCatCloseHookInstalled ||
+        gNativeCatPhysicalOpenTls == TLS_OUT_OF_INDEXES ||
+        gNativeCatBinaryModeTls == TLS_OUT_OF_INDEXES ||
+        gNativeCatCaptureTls == TLS_OUT_OF_INDEXES)
+    {
+        if (failureReason) *failureReason = "native game parser framing hooks/path TLS are unavailable";
+        return false;
+    }
+    int scratchManager[5]{};
+    int fileNameString[4]{};
+    if (!CreateGameString(fileNameString, physicalPath))
+    {
+        if (failureReason) *failureReason = "could not create native CAT filename string";
         return false;
     }
 
-    size_t cursor = 0;
+    NativeEditorCategoryCapture capture{};
+    CopyString(capture.physicalPath, sizeof(capture.physicalPath), physicalPath);
+    void* const previousPhysicalPath = TlsGetValue(gNativeCatPhysicalOpenTls);
+    void* const previousBinaryMode = TlsGetValue(gNativeCatBinaryModeTls);
+    void* const previousCapture = TlsGetValue(gNativeCatCaptureTls);
+    bool tlsReady = TlsSetValue(gNativeCatPhysicalOpenTls,
+                                const_cast<char*>(physicalPath)) != FALSE;
+    if (tlsReady)
+        tlsReady = TlsSetValue(gNativeCatBinaryModeTls, reinterpret_cast<void*>(1)) != FALSE;
+    if (tlsReady)
+        tlsReady = TlsSetValue(gNativeCatCaptureTls, &capture) != FALSE;
 
-    if (source.size() >= 3 &&
-        static_cast<unsigned char>(source[0]) == 0xEF &&
-        static_cast<unsigned char>(source[1]) == 0xBB &&
-        static_cast<unsigned char>(source[2]) == 0xBF)
-        cursor = 3;
-
-    constexpr size_t kMaxHeaderLines = 64;
-    size_t linesScanned = 0;
-    while (cursor < source.size() && linesScanned < kMaxHeaderLines)
+    volatile BYTE* const nativeOpenFlag = reinterpret_cast<volatile BYTE*>(kGameFileOpenFlag);
+    volatile DWORD* const nativeFileHandle = reinterpret_cast<volatile DWORD*>(kGameFileHandle);
+    bool streamAvailable = false;
+    if (tlsReady)
     {
-        const size_t lineStart = cursor;
-        size_t lineEnd = lineStart;
-        while (lineEnd < source.size() && source[lineEnd] != '\r' && source[lineEnd] != '\n')
-            ++lineEnd;
-
-        size_t contentStart = lineStart;
-        while (contentStart < lineEnd && (source[contentStart] == ' ' || source[contentStart] == '\t'))
-            ++contentStart;
-        size_t contentEnd = lineEnd;
-        while (contentEnd > contentStart && (source[contentEnd - 1] == ' ' || source[contentEnd - 1] == '\t'))
-            --contentEnd;
-
-        if (contentEnd > contentStart &&
-            contentEnd - contentStart >= 5 &&
-            _strnicmp(source.data() + contentStart, "Next:", 5) == 0)
+        const BYTE openFlagBefore = *nativeOpenFlag;
+        const DWORD fileHandleBefore = *nativeFileHandle;
+        capture.openFlagBefore = openFlagBefore;
+        capture.fileHandleBefore = fileHandleBefore;
+        if (fileHandleBefore != 0)
         {
-            if (failureReason) *failureReason = "Next: encountered before numeric set count";
-            return false;
+            if (failureReason) *failureReason = "native CDFileOperations already has an active file handle";
         }
-
-        bool hasDigits = contentStart < contentEnd;
-        size_t digitCursor = contentStart;
-        unsigned long parsed = 0;
-        size_t digits = 0;
-        while (digitCursor < contentEnd && source[digitCursor] >= '0' && source[digitCursor] <= '9')
+        else
         {
-            const unsigned int digit = static_cast<unsigned int>(source[digitCursor] - '0');
-            if (parsed > (32767UL - digit) / 10UL)
+            if (openFlagBefore != 0)
             {
-                hasDigits = false;
-                break;
+                *nativeOpenFlag = 0;
+                LogMessage("[EDITOR-CAT-NATIVE-STATE-RESET] stage=before-parse flag=%u handle=0x%08lX",
+                           static_cast<unsigned>(openFlagBefore), fileHandleBefore);
             }
-            parsed = parsed * 10UL + digit;
-            ++digitCursor;
-            ++digits;
+            streamAvailable = true;
         }
-        hasDigits = hasDigits && digits > 0;
-
-        if (hasDigits)
-        {
-            size_t tail = digitCursor;
-            while (tail < contentEnd && (source[tail] == ' ' || source[tail] == '\t'))
-                ++tail;
-            if (tail < contentEnd && source[tail] != '#')
-                hasDigits = false;
-        }
-
-        if (hasDigits && parsed > 0 && parsed <= 32767UL)
-        {
-            size_t next = lineEnd;
-            if (next < source.size() && source[next] == '\r') ++next;
-            if (next < source.size() && source[next] == '\n') ++next;
-
-            while (next < source.size())
-            {
-                size_t nextEnd = next;
-                while (nextEnd < source.size() && source[nextEnd] != '\r' && source[nextEnd] != '\n')
-                    ++nextEnd;
-                size_t first = next;
-                while (first < nextEnd && (source[first] == ' ' || source[first] == '\t'))
-                    ++first;
-
-                const bool blankLine = first == nextEnd;
-                const bool commentOnlyLine = first < nextEnd && source[first] == '#';
-                if (!blankLine && !commentOnlyLine)
-                {
-                    if (nextEnd - first >= 5 && _strnicmp(source.data() + first, "Next:", 5) == 0)
-                    {
-                        countLineStart = lineStart;
-                        bodyOffset = next;
-                        setCount = static_cast<unsigned short>(parsed);
-                        if (failureReason) *failureReason = nullptr;
-                        return true;
-                    }
-
-                    break;
-                }
-
-                next = nextEnd;
-                if (next < source.size() && source[next] == '\r') ++next;
-                if (next < source.size() && source[next] == '\n') ++next;
-            }
-        }
-
-        if (lineEnd >= source.size())
-            break;
-        cursor = lineEnd;
-        if (cursor < source.size() && source[cursor] == '\r') ++cursor;
-        if (cursor < source.size() && source[cursor] == '\n') ++cursor;
-        ++linesScanned;
     }
 
-    if (failureReason)
-        *failureReason = linesScanned >= kMaxHeaderLines ? "set count not found within first 64 header lines" :
-                         "no numeric set count followed by Next: record";
-    return false;
+    bool parsedByGame = false;
+    bool parserInvoked = false;
+    if (tlsReady && streamAvailable)
+    {
+        parserInvoked = true;
+        parsedByGame = InvokeNativeEditorCategoryParser(scratchManager, categoryIndex, fileNameString);
+    }
+
+    TlsSetValue(gNativeCatCaptureTls, previousCapture);
+    TlsSetValue(gNativeCatBinaryModeTls, previousBinaryMode);
+    TlsSetValue(gNativeCatPhysicalOpenTls, previousPhysicalPath);
+    capture.openFlagAfter = *nativeOpenFlag;
+    capture.fileHandleAfter = *nativeFileHandle;
+    const LONG totalCountHooks = InterlockedCompareExchange(&gNativeCatCountHookTotal, 0, 0);
+    const LONG totalBodyHooks = InterlockedCompareExchange(&gNativeCatBodyHookTotal, 0, 0);
+    const LONG totalEndHooks = InterlockedCompareExchange(&gNativeCatEndHookTotal, 0, 0);
+    const LONG totalOrphanHooks = InterlockedCompareExchange(&gNativeCatCaptureOrphanTotal, 0, 0);
+    LogMessage("[EDITOR-CAT-CAPTURE-DIAG] path=%s invoked=%u parsed=%u managerSets=%u "
+               "calls=%lu/%lu/%lu physical=%lu rb=%lu "
+               "countObjectTell=%08lX(globalFlag=%lu globalHandle=%08lX) "
+               "bodyObjectTell=%08lX(globalFlag=%lu globalHandle=%08lX) "
+               "endObjectTell=%08lX(globalFlag=%lu globalHandle=%08lX) "
+               "pre=%lu/%08lX post=%lu/%08lX "
+               "game=%lu/%08lX win32=%lu/%08lX/%lu totals=%ld/%ld/%ld orphan=%ld",
+               physicalPath, parserInvoked ? 1u : 0u, parsedByGame ? 1u : 0u,
+               static_cast<unsigned>( *reinterpret_cast<unsigned short*>(reinterpret_cast<BYTE*>(scratchManager) + 2 * categoryIndex)),
+               static_cast<unsigned long>(capture.countCalls),
+               static_cast<unsigned long>(capture.bodyCalls),
+               static_cast<unsigned long>(capture.endCalls),
+               static_cast<unsigned long>(capture.physicalOpenOverrideHits),
+               static_cast<unsigned long>(capture.binaryModeOverrideHits),
+               capture.countTell, static_cast<unsigned long>(capture.countFlag), capture.countHandle,
+               capture.bodyTell, static_cast<unsigned long>(capture.bodyFlag), capture.bodyHandle,
+               capture.endTell, static_cast<unsigned long>(capture.endFlag), capture.endHandle,
+               static_cast<unsigned long>(capture.openFlagBefore), capture.fileHandleBefore,
+               static_cast<unsigned long>(capture.openFlagAfter), capture.fileHandleAfter,
+               static_cast<unsigned long>(capture.gameOpenCalls), capture.gameOpenResult,
+               static_cast<unsigned long>(capture.win32OpenCalls), capture.win32OpenHandle,
+               static_cast<unsigned long>(capture.win32OpenError),
+               totalCountHooks, totalBodyHooks, totalEndHooks, totalOrphanHooks);
+
+    if (parserInvoked && *nativeFileHandle != 0)
+        CloseGameReadOnlyFile();
+    else if (parserInvoked && *nativeFileHandle == 0 && *nativeOpenFlag != 0)
+    {
+        const BYTE staleFlag = *nativeOpenFlag;
+        *nativeOpenFlag = 0;
+        LogMessage("[EDITOR-CAT-NATIVE-STATE-RESET] stage=after-parse flag=%u handle=0x00000000",
+                   static_cast<unsigned>(staleFlag));
+    }
+
+    const unsigned short nativeManagerSetCount =
+        *reinterpret_cast<unsigned short*>(reinterpret_cast<BYTE*>(scratchManager) + 2 * categoryIndex);
+    DestroyNativeEditorCategoryManager(scratchManager);
+    ReleaseGameString(fileNameString);
+
+    if (!tlsReady)
+    {
+        if (failureReason) *failureReason = "could not set native CAT parser capture TLS";
+        return false;
+    }
+    if (!streamAvailable)
+        return false;
+    if (!parsedByGame)
+    {
+        if (failureReason) *failureReason = "native sub_4DB530 rejected the CAT file";
+        return false;
+    }
+    if (nativeManagerSetCount <= 0 || nativeManagerSetCount > 32767)
+    {
+        if (failureReason) *failureReason = "native parser returned an invalid CAT set count";
+        return false;
+    }
+    if (capture.countLineStart == 0 ||
+        capture.countLineStart > capture.bodyOffset ||
+        capture.bodyOffset >= capture.bodyEnd ||
+        capture.bodyEnd > rawSource.size())
+    {
+        if (failureReason) *failureReason = "native parser framing offsets are outside the raw CAT source (see EDITOR-CAT-CAPTURE-DIAG)";
+        return false;
+    }
+
+    setCount = nativeManagerSetCount;
+    countLineStart = static_cast<size_t>(capture.countLineStart);
+    bodyOffset = static_cast<size_t>(capture.bodyOffset);
+    bodyEnd = static_cast<size_t>(capture.bodyEnd);
+    if (failureReason) *failureReason = nullptr;
+    LogMessage("[EDITOR-CAT-NATIVE-PARSE] path=%s parser=0x%08lX sets=%u byteBody=%u..%u",
+               physicalPath, kGameEditorCategoryParser, static_cast<unsigned>(setCount),
+               static_cast<unsigned>(bodyOffset), static_cast<unsigned>(bodyEnd));
+    return true;
 }
 
 void BuildEditorCategoryPreview(const std::vector<char>& source, char* output, size_t outputSize)
@@ -922,166 +1493,26 @@ void BuildEditorCategoryPreview(const std::vector<char>& source, char* output, s
 
 bool AppendEditorCategoryBody(std::vector<char>& mergedBody,
                               const std::vector<char>& source,
-                              size_t bodyOffset)
+                              size_t bodyOffset,
+                              size_t bodyEndOffset)
 {
-    if (bodyOffset >= source.size())
+    if (bodyOffset >= bodyEndOffset || bodyEndOffset > source.size())
         return false;
-
-    size_t sourceStart = bodyOffset;
-    size_t sourceEnd = source.size();
-
-    while (sourceStart < sourceEnd &&
-           (source[sourceStart] == '\r' || source[sourceStart] == '\n'))
-        ++sourceStart;
-    while (sourceEnd > sourceStart &&
-           (source[sourceEnd - 1] == '\r' || source[sourceEnd - 1] == '\n'))
-        --sourceEnd;
-    if (sourceStart >= sourceEnd)
-        return false;
-
-    const bool needsSeparator = !mergedBody.empty();
-    const size_t sourceBytes = sourceEnd - sourceStart;
-
-    const size_t separatorBytes = needsSeparator ? 4u : 0u;
+    const size_t sourceBytes = bodyEndOffset - bodyOffset;
+    const bool needsLineBreak = !mergedBody.empty() &&
+        mergedBody.back() != '\r' && mergedBody.back() != '\n';
+    const size_t separatorBytes = needsLineBreak ? 2u : 0u;
     if (mergedBody.size() > kMaxMergedEditorCategoryBytes ||
         sourceBytes > kMaxMergedEditorCategoryBytes - mergedBody.size() ||
         separatorBytes > kMaxMergedEditorCategoryBytes - mergedBody.size() - sourceBytes)
         return false;
 
-    if (needsSeparator)
+    if (needsLineBreak)
     {
         mergedBody.push_back('\r');
         mergedBody.push_back('\n');
-        mergedBody.push_back('\r');
-        mergedBody.push_back('\n');
     }
-    mergedBody.insert(mergedBody.end(), source.begin() + sourceStart, source.begin() + sourceEnd);
-    return true;
-}
-
-bool ReadEditorCategoryLine(const std::vector<char>& source, size_t& cursor, std::string& line)
-{
-    line.clear();
-    while (cursor < source.size())
-    {
-        const size_t start = cursor;
-        while (cursor < source.size() && source[cursor] != '\r' && source[cursor] != '\n')
-            ++cursor;
-        const size_t end = cursor;
-        if (cursor < source.size() && source[cursor] == '\r') ++cursor;
-        if (cursor < source.size() && source[cursor] == '\n') ++cursor;
-
-        size_t first = start;
-        size_t last = end;
-        while (first < last && (source[first] == ' ' || source[first] == '\t')) ++first;
-        while (last > first && (source[last - 1] == ' ' || source[last - 1] == '\t')) --last;
-        if (first == last || source[first] == '#')
-            continue;
-        line.assign(source.data() + first, last - first);
-        return true;
-    }
-    return false;
-}
-
-bool ParseEditorCategoryUnsigned(const std::string& line, unsigned long& value)
-{
-    value = 0;
-    size_t i = 0;
-    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-    const size_t digitStart = i;
-    while (i < line.size() && line[i] >= '0' && line[i] <= '9')
-    {
-        const unsigned long digit = static_cast<unsigned long>(line[i] - '0');
-        if (value > (32767UL - digit) / 10UL)
-            return false;
-        value = value * 10UL + digit;
-        ++i;
-    }
-    if (i == digitStart)
-        return false;
-    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-    return i == line.size() || line[i] == '#';
-}
-
-bool ValidateEditorCategoryStructure(const std::vector<char>& source,
-                                     unsigned short expectedSets,
-                                     const char** failureReason = nullptr)
-{
-    if (failureReason) *failureReason = "unknown CAT structure error";
-    unsigned short declaredSets = 0;
-    size_t countLineStart = 0;
-    size_t bodyOffset = 0;
-    const char* parseReason = nullptr;
-    if (!ParseEditorCategoryDocument(source, declaredSets, countLineStart, bodyOffset, &parseReason))
-    {
-        if (failureReason) *failureReason = parseReason ? parseReason : "count header parse failed";
-        return false;
-    }
-    if (declaredSets != expectedSets)
-    {
-        if (failureReason) *failureReason = "declared set count mismatch";
-        return false;
-    }
-
-    size_t cursor = bodyOffset;
-    std::string line;
-    for (unsigned short setIndex = 0; setIndex < declaredSets; ++setIndex)
-    {
-        if (!ReadEditorCategoryLine(source, cursor, line))
-        {
-            if (failureReason) *failureReason = "missing Next marker";
-            return false;
-        }
-        const size_t comment = line.find('#');
-        std::string marker = line.substr(0, comment);
-        while (!marker.empty() && (marker.back() == ' ' || marker.back() == '\t')) marker.pop_back();
-        if (marker != "Next:")
-        {
-            if (failureReason) *failureReason = "expected Next marker";
-            return false;
-        }
-
-        if (!ReadEditorCategoryLine(source, cursor, line))
-        {
-            if (failureReason) *failureReason = "missing category label";
-            return false;
-        }
-        if (!ReadEditorCategoryLine(source, cursor, line))
-        {
-            if (failureReason) *failureReason = "missing object count";
-            return false;
-        }
-        unsigned long objectCount = 0;
-        if (!ParseEditorCategoryUnsigned(line, objectCount))
-        {
-            if (failureReason) *failureReason = "invalid object count";
-            return false;
-        }
-
-        for (unsigned long objectIndex = 0; objectIndex < objectCount; ++objectIndex)
-        {
-            if (!ReadEditorCategoryLine(source, cursor, line))
-            {
-                if (failureReason) *failureReason = "object count exceeds available rows";
-                return false;
-            }
-            const size_t rowComment = line.find('#');
-            std::string rowHead = line.substr(0, rowComment);
-            while (!rowHead.empty() && (rowHead.back() == ' ' || rowHead.back() == '\t')) rowHead.pop_back();
-            if (rowHead == "Next:")
-            {
-                if (failureReason) *failureReason = "Next marker encountered before object count completed";
-                return false;
-            }
-        }
-    }
-
-    while (ReadEditorCategoryLine(source, cursor, line))
-    {
-        if (failureReason) *failureReason = "unexpected non-comment data after declared CAT sets";
-        return false;
-    }
-    if (failureReason) *failureReason = nullptr;
+    mergedBody.insert(mergedBody.end(), source.begin() + bodyOffset, source.begin() + bodyEndOffset);
     return true;
 }
 
@@ -1233,8 +1664,18 @@ int BuildMergedEditorCategory(const char* relative, char* output, size_t outputS
     const int categoryIndex = GetEditorCategoryIndex(relative);
     if (categoryIndex < 0)
         return 0;
+    const int nativeParserCategoryIndex = GetNativeEditorCategoryIndex(categoryIndex);
+    if (nativeParserCategoryIndex < 0)
+        return -1;
     if (!gEditorMergeLockInitialized)
         return -1;
+    ScopedEditorCategoryMergeGuard mergeGuard;
+    if (!mergeGuard.Entered())
+    {
+        LogMessage("[EDITOR-CAT-REENTRY-SKIP] nested CAT merge suppressed path=%s tls=%lu",
+                   relative, gEditorCategoryMergeGuardTls);
+        return -1;
+    }
 
     EnterCriticalSection(&gEditorMergeLock);
     if (gMergedEditorCategoryReady[categoryIndex])
@@ -1297,10 +1738,11 @@ int BuildMergedEditorCategory(const char* relative, char* output, size_t outputS
             LeaveCriticalSection(&gEditorMergeLock);
             return -1;
         }
-        if (!ParseEditorCategoryDocument(stockContents, stockSets, stockCountLineStart,
-                                         stockBodyOffset, &parseReason) ||
-            !ValidateEditorCategoryStructure(stockContents, stockSets, &parseReason) ||
-            !AppendEditorCategoryBody(mergedBody, stockContents, stockBodyOffset))
+        size_t stockBodyEnd = 0;
+        if (!ParseNativeEditorCategoryLayout(stockPath, nativeParserCategoryIndex, stockContents, stockSets,
+                                            stockCountLineStart, stockBodyOffset,
+                                            stockBodyEnd, &parseReason) ||
+            !AppendEditorCategoryBody(mergedBody, stockContents, stockBodyOffset, stockBodyEnd))
         {
             char preview[96]{};
             BuildEditorCategoryPreview(stockContents, preview, sizeof(preview));
@@ -1314,10 +1756,10 @@ int BuildMergedEditorCategory(const char* relative, char* output, size_t outputS
         haveOutputPrefix = true;
         totalSets = stockSets;
         stockSetCount = stockSets;
-        LogMessage("[EDITOR-CAT-STOCK] path=%s sets=%u countLineOffset=%u bodyOffset=%u prefixBytes=%u bytes=%u",
+        LogMessage("[EDITOR-CAT-STOCK] path=%s sets=%u countLineOffset=%u bodyOffset=%u bodyEnd=%u bytes=%u parser=game-native",
                    stockPath, static_cast<unsigned>(stockSets),
                    static_cast<unsigned>(stockCountLineStart), static_cast<unsigned>(stockBodyOffset),
-                   static_cast<unsigned>(stockCountLineStart), static_cast<unsigned>(stockContents.size()));
+                   static_cast<unsigned>(stockBodyEnd), static_cast<unsigned>(stockContents.size()));
     }
     else
     {
@@ -1337,9 +1779,10 @@ int BuildMergedEditorCategory(const char* relative, char* output, size_t outputS
         size_t modCountLineStart = 0;
         size_t modBodyOffset = 0;
         const char* modParseReason = nullptr;
-        if (!ParseEditorCategoryDocument(modContents, setsInMod, modCountLineStart,
-                                         modBodyOffset, &modParseReason) ||
-            !ValidateEditorCategoryStructure(modContents, setsInMod, &modParseReason))
+        size_t modBodyEnd = 0;
+        if (!ParseNativeEditorCategoryLayout(modFiles[i].c_str(), nativeParserCategoryIndex, modContents, setsInMod,
+                                            modCountLineStart, modBodyOffset,
+                                            modBodyEnd, &modParseReason))
         {
             char preview[96]{};
             BuildEditorCategoryPreview(modContents, preview, sizeof(preview));
@@ -1360,7 +1803,7 @@ int BuildMergedEditorCategory(const char* relative, char* output, size_t outputS
             LeaveCriticalSection(&gEditorMergeLock);
             return -1;
         }
-        if (!AppendEditorCategoryBody(mergedBody, modContents, modBodyOffset))
+        if (!AppendEditorCategoryBody(mergedBody, modContents, modBodyOffset, modBodyEnd))
         {
             LogMessage("[EDITOR-CAT-MERGE-FAILED] merged body exceeds %u bytes for %s",
                        static_cast<unsigned>(kMaxMergedEditorCategoryBytes), relative);
@@ -1371,9 +1814,10 @@ int BuildMergedEditorCategory(const char* relative, char* output, size_t outputS
         totalSets += setsInMod;
         modSetCount += setsInMod;
         ++appendedModCount;
-        LogMessage("[EDITOR-CAT-MOD] path=%s sets=%u bodyOffset=%u bytes=%u cumulativeSets=%lu",
+        LogMessage("[EDITOR-CAT-MOD-FRAMED] path=%s sets=%u bodyOffset=%u bodyEnd=%u bytes=%u cumulativeSets=%lu nativeParser=0x%08lX",
                    modFiles[i].c_str(), static_cast<unsigned>(setsInMod),
-                   static_cast<unsigned>(modBodyOffset), static_cast<unsigned>(modContents.size()), totalSets);
+                   static_cast<unsigned>(modBodyOffset), static_cast<unsigned>(modBodyEnd),
+                   static_cast<unsigned>(modContents.size()), totalSets, kGameEditorCategoryParser);
     }
 
     if (appendedModCount == 0 || totalSets == 0 || mergedBody.empty())
@@ -1386,7 +1830,7 @@ int BuildMergedEditorCategory(const char* relative, char* output, size_t outputS
 
     char countLine[128]{};
     const int countLength = _snprintf_s(countLine, sizeof(countLine), _TRUNCATE,
-                                        "%lu\t\t\t\t\t\t# Number of categories\r\n\r\n", totalSets);
+                                        "%lu\t\t\t\t\t\t# Number of categories\r\n", totalSets);
     if (countLength < 0 || mergedBody.size() > kMaxMergedEditorCategoryBytes - static_cast<size_t>(countLength))
     {
         LogMessage("[EDITOR-CAT-MERGE-FAILED] complete CAT exceeds %u bytes for %s",
@@ -1408,18 +1852,15 @@ int BuildMergedEditorCategory(const char* relative, char* output, size_t outputS
     merged.insert(merged.end(), countLine, countLine + countLength);
     merged.insert(merged.end(), mergedBody.begin(), mergedBody.end());
 
-    const char* mergedValidationReason = nullptr;
-    if (totalSets > 32767UL ||
-        !ValidateEditorCategoryStructure(merged, static_cast<unsigned short>(totalSets), &mergedValidationReason))
+    if (totalSets > 32767UL || merged.empty())
     {
-        LogMessage("[EDITOR-CAT-MERGE-FAILED] generated CAT failed structural validation path=%s reason=%s totalSets=%lu bytes=%u; using original",
-                   relative, mergedValidationReason ? mergedValidationReason : "set count exceeds signed-short range",
-                   totalSets, static_cast<unsigned>(merged.size()));
+        LogMessage("[EDITOR-CAT-MERGE-FAILED] generated CAT exceeds native set-count range or is empty path=%s totalSets=%lu bytes=%u",
+                   relative, totalSets, static_cast<unsigned>(merged.size()));
         LeaveCriticalSection(&gEditorMergeLock);
         return -1;
     }
-    LogMessage("[EDITOR-CAT-MERGE-VALIDATED] path=%s declaredSets=%lu bytes=%u",
-               relative, totalSets, static_cast<unsigned>(merged.size()));
+    LogMessage("[EDITOR-CAT-READY-FOR-GAME-PARSER] path=%s parser=0x%08lX declaredSets=%lu bytes=%u",
+               relative, kGameEditorCategoryParser, totalSets, static_cast<unsigned>(merged.size()));
 
     gMergedEditorCategoryData[categoryIndex].swap(merged);
     gMergedEditorCategoryReady[categoryIndex] = true;
@@ -2810,6 +3251,35 @@ HANDLE WINAPI HookCreateFileA(LPCSTR fileName, DWORD desiredAccess, DWORD shareM
                               LPSECURITY_ATTRIBUTES securityAttributes, DWORD creationDisposition,
                               DWORD flagsAndAttributes, HANDLE templateFile)
 {
+    const char* const nativeCatPhysicalPath = GetNativeCatPhysicalOpenOverride();
+    if (nativeCatPhysicalPath && fileName &&
+        IsSameNormalizedPath(fileName, nativeCatPhysicalPath))
+    {
+        HANDLE opened = gRealCreateFileA
+            ? gRealCreateFileA(fileName, desiredAccess, shareMode, securityAttributes,
+                               creationDisposition, flagsAndAttributes, templateFile)
+            : INVALID_HANDLE_VALUE;
+        const DWORD error = opened == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+        if (gNativeCatCaptureTls != TLS_OUT_OF_INDEXES)
+        {
+            NativeEditorCategoryCapture* const capture =
+                static_cast<NativeEditorCategoryCapture*>(TlsGetValue(gNativeCatCaptureTls));
+            if (capture)
+            {
+                ++capture->win32OpenCalls;
+                capture->win32OpenHandle = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(opened));
+                capture->win32OpenError = error;
+            }
+        }
+        LogMessage("[EDITOR-CAT-WIN32-OPEN] api=A path=%s handle=0x%08lX error=%lu "
+                   "access=0x%08lX share=0x%08lX disposition=%lu flags=0x%08lX",
+                   fileName, static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(opened)), error,
+                   desiredAccess, shareMode, creationDisposition, flagsAndAttributes);
+        if (opened == INVALID_HANDLE_VALUE)
+            SetLastError(error);
+        return opened;
+    }
+
     char* profileSavePath = ResolveProfileSavePath(fileName);
     if (profileSavePath && gRealCreateFileA)
     {
@@ -2879,6 +3349,40 @@ HANDLE WINAPI HookCreateFileW(LPCWSTR fileName, DWORD desiredAccess, DWORD share
                               LPSECURITY_ATTRIBUTES securityAttributes, DWORD creationDisposition,
                               DWORD flagsAndAttributes, HANDLE templateFile)
 {
+    const char* const nativeCatPhysicalPath = GetNativeCatPhysicalOpenOverride();
+    if (nativeCatPhysicalPath && fileName)
+    {
+        char nativePathAnsi[kMaxPathBuffer]{};
+        if (WideCharToMultiByte(CP_ACP, 0, fileName, -1, nativePathAnsi,
+                                static_cast<int>(sizeof(nativePathAnsi)), nullptr, nullptr) > 0 &&
+            IsSameNormalizedPath(nativePathAnsi, nativeCatPhysicalPath))
+        {
+            HANDLE opened = gRealCreateFileW
+                ? gRealCreateFileW(fileName, desiredAccess, shareMode, securityAttributes,
+                                   creationDisposition, flagsAndAttributes, templateFile)
+                : INVALID_HANDLE_VALUE;
+            const DWORD error = opened == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+            if (gNativeCatCaptureTls != TLS_OUT_OF_INDEXES)
+            {
+                NativeEditorCategoryCapture* const capture =
+                    static_cast<NativeEditorCategoryCapture*>(TlsGetValue(gNativeCatCaptureTls));
+                if (capture)
+                {
+                    ++capture->win32OpenCalls;
+                    capture->win32OpenHandle = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(opened));
+                    capture->win32OpenError = error;
+                }
+            }
+            LogMessage("[EDITOR-CAT-WIN32-OPEN] api=W path=%s handle=0x%08lX error=%lu "
+                       "access=0x%08lX share=0x%08lX disposition=%lu flags=0x%08lX",
+                       nativePathAnsi, static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(opened)), error,
+                       desiredAccess, shareMode, creationDisposition, flagsAndAttributes);
+            if (opened == INVALID_HANDLE_VALUE)
+                SetLastError(error);
+            return opened;
+        }
+    }
+
     if (fileName && gRealCreateFileW)
     {
         char inputAnsi[kMaxPathBuffer]{};
@@ -3633,6 +4137,22 @@ static bool WaitForModsReadyBeforeGameOpen(const char* filename)
 
 extern "C" char* __cdecl ResolveReadOverride(const char* filename, const char* mode)
 {
+    const char* const nativeCatPhysicalPath = GetNativeCatPhysicalOpenOverride();
+    if (nativeCatPhysicalPath && filename &&
+        IsSameNormalizedPath(filename, nativeCatPhysicalPath) && IsReadOnlyOpenMode(mode))
+    {
+        if (gNativeCatCaptureTls != TLS_OUT_OF_INDEXES)
+        {
+            NativeEditorCategoryCapture* const capture =
+                static_cast<NativeEditorCategoryCapture*>(TlsGetValue(gNativeCatCaptureTls));
+            if (capture)
+                ++capture->physicalOpenOverrideHits;
+        }
+        LogMessage("[EDITOR-CAT-PHYSICAL-OPEN] request=%s physical=%s mode=%s",
+                   filename, nativeCatPhysicalPath, mode ? mode : "<null>");
+        return const_cast<char*>(nativeCatPhysicalPath);
+    }
+
     if (!ModsReady())
     {
         if (!WaitForModsReadyBeforeGameOpen(filename))
@@ -3721,6 +4241,24 @@ extern "C" char* __cdecl ResolveReadOverride(const char* filename, const char* m
 }
 
 
+extern "C" void __cdecl LogNativeCatGameOpenOutcome(const char* filename,
+                                                        const char* mode,
+                                                        void* result)
+{
+    if (gNativeCatCaptureTls == TLS_OUT_OF_INDEXES)
+        return;
+    NativeEditorCategoryCapture* const capture =
+        static_cast<NativeEditorCategoryCapture*>(TlsGetValue(gNativeCatCaptureTls));
+    if (!capture || !IsSameNormalizedPath(filename, capture->physicalPath))
+        return;
+
+    ++capture->gameOpenCalls;
+    capture->gameOpenResult = static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(result));
+    LogMessage("[EDITOR-CAT-GAME-OPEN] path=%s mode=%s result=0x%08lX success=%u",
+               filename ? filename : "<null>", mode ? mode : "<null>",
+               capture->gameOpenResult, result ? 1u : 0u);
+}
+
 extern "C" void __cdecl LogOpenOutcome(const char* filename, int opened)
 {
     const LONG trace = InterlockedIncrement(&gOpenResultTraceCount);
@@ -3755,6 +4293,11 @@ extern "C" __declspec(naked) int GameOpenHook()
         call dword ptr [gOriginalOpen]
         mov dword ptr [ebp-10h], eax
         push eax
+        push dword ptr [ebp-8]
+        push dword ptr [ebp-4]
+        call LogNativeCatGameOpenOutcome
+        add esp, 0Ch
+        push dword ptr [ebp-10h]
         push dword ptr [ebp-4]
         call LogOpenOutcome
         add esp, 8
@@ -3770,11 +4313,27 @@ extern "C" __declspec(naked) int GameOpenHook()
         test eax, eax
         jz use_original_path
 
-        mov eax, dword ptr [ebp-0Ch]
+        push dword ptr [ebp-0Ch]
+        call GetNativeCatOpenModeOverride
+        add esp, 4
+        test eax, eax
+        jz keep_native_open_mode
+        mov edx, eax
+        jmp native_open_mode_ready
+
+    keep_native_open_mode:
         mov edx, dword ptr [ebp-8]
+
+    native_open_mode_ready:
+        mov eax, dword ptr [ebp-0Ch]
         call dword ptr [gOriginalOpen]
         mov dword ptr [ebp-10h], eax
         push eax
+        push dword ptr [ebp-8]
+        push dword ptr [ebp-0Ch]
+        call LogNativeCatGameOpenOutcome
+        add esp, 0Ch
+        push dword ptr [ebp-10h]
         push dword ptr [ebp-0Ch]
         call LogOpenOutcome
         add esp, 8
@@ -3785,9 +4344,25 @@ extern "C" __declspec(naked) int GameOpenHook()
     use_original_path:
         mov eax, dword ptr [ebp-4]
         mov edx, dword ptr [ebp-8]
+        push dword ptr [ebp-4]
+        call GetNativeCatOpenModeOverride
+        add esp, 4
+        test eax, eax
+        jz restore_original_mode
+        mov edx, eax
+        jmp original_mode_ready
+    restore_original_mode:
+        mov edx, dword ptr [ebp-8]
+    original_mode_ready:
+        mov eax, dword ptr [ebp-4]
         call dword ptr [gOriginalOpen]
         mov dword ptr [ebp-10h], eax
         push eax
+        push dword ptr [ebp-8]
+        push dword ptr [ebp-4]
+        call LogNativeCatGameOpenOutcome
+        add esp, 0Ch
+        push dword ptr [ebp-10h]
         push dword ptr [ebp-4]
         call LogOpenOutcome
         add esp, 8
@@ -3812,6 +4387,15 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         gEditorMergeLockInitialized = true;
         gIatLockInitialized = true;
         gPathTls = TlsAlloc();
+        gNativeCatPhysicalOpenTls = TlsAlloc();
+        gNativeCatBinaryModeTls = TlsAlloc();
+        gNativeCatCaptureTls = TlsAlloc();
+        gEditorCategoryMergeGuardTls = TlsAlloc();
+        if (gNativeCatPhysicalOpenTls == TLS_OUT_OF_INDEXES ||
+            gNativeCatBinaryModeTls == TLS_OUT_OF_INDEXES ||
+            gNativeCatCaptureTls == TLS_OUT_OF_INDEXES ||
+            gEditorCategoryMergeGuardTls == TLS_OUT_OF_INDEXES)
+            ForceLog("[EDITOR-CAT] failed to allocate native CAT TLS, error=%lu", GetLastError());
         SetGamePaths();
 
         if (!gRootReady)
@@ -3852,6 +4436,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 
         HMODULE exeModule = GetModuleHandleA(nullptr);
         gOpenHookInstalled = InstallGameOpenHook(exeModule);
+        const bool nativeCatCaptureInstalled = InstallNativeEditorCategoryCaptureHook(exeModule);
+        if (!nativeCatCaptureInstalled)
+            ForceLog("[EDITOR-CAT] full native parser framing is unavailable for this executable");
+        const bool editorSwitchCapacityInstalled = InstallEditorCategorySwitchCapacityHook(exeModule);
+        if (!editorSwitchCapacityInstalled)
+            ForceLog("[EDITOR-SWITCH-CAPACITY] dynamic category-list allocation hook was not installed");
 
         if (!gOpenHookInstalled)
             ForceLog("[ERROR] Game file-open hook was not installed. This executable does not match the Crashday 1.2.");
@@ -3886,11 +4476,21 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
                 HeapFree(GetProcessHeap(), 0, buffer);
             TlsSetValue(gPathTls, nullptr);
         }
+        if (gNativeCatPhysicalOpenTls != TLS_OUT_OF_INDEXES)
+            TlsSetValue(gNativeCatPhysicalOpenTls, nullptr);
+        if (gNativeCatBinaryModeTls != TLS_OUT_OF_INDEXES)
+            TlsSetValue(gNativeCatBinaryModeTls, nullptr);
+        if (gNativeCatCaptureTls != TLS_OUT_OF_INDEXES)
+            TlsSetValue(gNativeCatCaptureTls, nullptr);
+        if (gEditorCategoryMergeGuardTls != TLS_OUT_OF_INDEXES)
+            TlsSetValue(gEditorCategoryMergeGuardTls, nullptr);
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
         InterlockedExchange(&gShuttingDown, 1);
         RestoreIatPatches();
+        RestoreEditorCategorySwitchCapacityHook();
+        RestoreNativeEditorCategoryCaptureHook();
         RestoreGameOpenHook();
         RestoreGetProcAddressHook();
         CleanupMergedEditorCategories();
@@ -3903,6 +4503,26 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         }
         if (gPathTls != TLS_OUT_OF_INDEXES)
             TlsFree(gPathTls);
+        if (gNativeCatPhysicalOpenTls != TLS_OUT_OF_INDEXES)
+        {
+            TlsFree(gNativeCatPhysicalOpenTls);
+            gNativeCatPhysicalOpenTls = TLS_OUT_OF_INDEXES;
+        }
+        if (gNativeCatBinaryModeTls != TLS_OUT_OF_INDEXES)
+        {
+            TlsFree(gNativeCatBinaryModeTls);
+            gNativeCatBinaryModeTls = TLS_OUT_OF_INDEXES;
+        }
+        if (gNativeCatCaptureTls != TLS_OUT_OF_INDEXES)
+        {
+            TlsFree(gNativeCatCaptureTls);
+            gNativeCatCaptureTls = TLS_OUT_OF_INDEXES;
+        }
+        if (gEditorCategoryMergeGuardTls != TLS_OUT_OF_INDEXES)
+        {
+            TlsFree(gEditorCategoryMergeGuardTls);
+            gEditorCategoryMergeGuardTls = TLS_OUT_OF_INDEXES;
+        }
         DeleteCriticalSection(&gSearchLock);
         if (gEditorMergeLockInitialized)
         {
