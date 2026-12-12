@@ -163,10 +163,6 @@ BYTE* gNativeCatCountLineCallSite = nullptr;
 BYTE* gNativeCatBodyOffsetCallSite = nullptr;
 BYTE* gNativeCatCloseCallSite = nullptr;
 bool gNativeCatCloseHookInstalled = false;
-BYTE gSavedEditorCategorySwitchCapacityCall[5]{};
-BYTE* gEditorCategorySwitchCapacityCallSite = nullptr;
-bool gEditorCategorySwitchCapacityHookInstalled = false;
-volatile LONG gEditorCategorySwitchCapacityHookCalls = 0;
 
 class ScopedEditorCategoryMergeGuard
 {
@@ -899,7 +895,6 @@ bool ReadNativeFile(const char* path, std::vector<char>& contents)
 constexpr DWORD kGameEditorCategoryParser = 0x004DB530;
 constexpr DWORD kGameFileClose = 0x00660970;
 constexpr DWORD kGameFileTell = 0x00660A90;
-constexpr DWORD kEditorCategorySwitchCapacityCall = 0x004E56C6;
 constexpr DWORD kGameFileObjectTell = 0x0069AFF0;
 constexpr DWORD kGameFileOpenFlag = 0x007DF0E0;
 constexpr DWORD kGameFileHandle = 0x007DF0F4;
@@ -1086,50 +1081,6 @@ extern "C" __declspec(naked) void NativeEditorCategoryCloseCaptureHook()
     }
 }
 
-void RecordEditorCategorySwitchCapacity(int category, int capacity)
-{
-    const LONG call = InterlockedIncrement(&gEditorCategorySwitchCapacityHookCalls);
-    if (call <= 64)
-        LogMessage("[EDITOR-SWITCH-CAPACITY] call=%ld category=%d allocated=%d",
-                   call, category, capacity);
-}
-
-extern "C" __declspec(naked) void EditorCategorySwitchCapacityHook()
-{
-    __asm
-    {
-        push ebx
-        push edi
-        push ebp
-        mov eax, dword ptr [esp+70h]
-        mov eax, dword ptr [eax+4]
-        movsx edx, byte ptr [esp+74h]
-        mov ecx, 004DCA30h
-        call ecx
-        movsx edx, ax
-        cmp edx, 1
-        jge capacity_ready
-        mov edx, 1
-
-    capacity_ready:
-        mov ebx, edx
-        movsx ecx, byte ptr [esp+74h]
-        push ebx
-        push ecx
-        call RecordEditorCategorySwitchCapacity
-        add esp, 8
-        mov edx, ebx
-        mov eax, dword ptr ds:[007A9184h]
-        mov ecx, 004B2790h
-        call ecx
-        xor esi, esi
-        pop ebp
-        pop edi
-        pop ebx
-        ret
-    }
-}
-
 bool InstallNativeCallSiteHook(HMODULE exeModule, DWORD address,
                                 const BYTE expected[5], void* hook,
                                 BYTE saved[5], BYTE** installedSite,
@@ -1140,7 +1091,7 @@ bool InstallNativeCallSiteHook(HMODULE exeModule, DWORD address,
     BYTE* const site = reinterpret_cast<BYTE*>(exeModule) + (address - kPreferredImageBase);
     if (std::memcmp(site, expected, 5) != 0)
     {
-        ForceLog("[HOOK] %s callsite mismatch at 0x%08lX; hook disabled",
+        ForceLog("[EDITOR-CAT] native parser %s callsite mismatch at 0x%08lX; capture hook disabled",
                  label, address);
         return false;
     }
@@ -1148,7 +1099,7 @@ bool InstallNativeCallSiteHook(HMODULE exeModule, DWORD address,
     DWORD oldProtect = 0;
     if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProtect))
     {
-        ForceLog("[HOOK] VirtualProtect failed for %s hook, error=%lu",
+        ForceLog("[EDITOR-CAT] VirtualProtect failed for native parser %s hook, error=%lu",
                  label, GetLastError());
         return false;
     }
@@ -1234,34 +1185,6 @@ void RestoreNativeEditorCategoryCaptureHook()
     RestoreNativeCallSiteHook(&gNativeCatBodyOffsetCallSite, gSavedNativeCatBodyOffsetCall);
     RestoreNativeCallSiteHook(&gNativeCatCountLineCallSite, gSavedNativeCatCountLineCall);
     gNativeCatCloseHookInstalled = false;
-}
-
-bool InstallEditorCategorySwitchCapacityHook(HMODULE exeModule)
-{
-    if (gEditorCategorySwitchCapacityHookInstalled)
-        return true;
-    const BYTE expected[5] = { 0xE8, 0xC5, 0xD0, 0xFC, 0xFF };
-    if (!InstallNativeCallSiteHook(exeModule, kEditorCategorySwitchCapacityCall,
-                                   expected,
-                                   reinterpret_cast<void*>(&EditorCategorySwitchCapacityHook),
-                                   gSavedEditorCategorySwitchCapacityCall,
-                                   &gEditorCategorySwitchCapacityCallSite,
-                                   "editor-category-switch-capacity"))
-        return false;
-
-    gEditorCategorySwitchCapacityHookInstalled = true;
-    ForceLog("[EDITOR-SWITCH-CAPACITY] dynamic category-list allocation hook installed at 0x%08lX",
-             kEditorCategorySwitchCapacityCall);
-    return true;
-}
-
-void RestoreEditorCategorySwitchCapacityHook()
-{
-    if (!gEditorCategorySwitchCapacityHookInstalled && !gEditorCategorySwitchCapacityCallSite)
-        return;
-    RestoreNativeCallSiteHook(&gEditorCategorySwitchCapacityCallSite,
-                              gSavedEditorCategorySwitchCapacityCall);
-    gEditorCategorySwitchCapacityHookInstalled = false;
 }
 
 bool InvokeNativeEditorCategoryParser(int manager[5], int categoryIndex, int fileNameString[4])
@@ -4439,9 +4362,6 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         const bool nativeCatCaptureInstalled = InstallNativeEditorCategoryCaptureHook(exeModule);
         if (!nativeCatCaptureInstalled)
             ForceLog("[EDITOR-CAT] full native parser framing is unavailable for this executable");
-        const bool editorSwitchCapacityInstalled = InstallEditorCategorySwitchCapacityHook(exeModule);
-        if (!editorSwitchCapacityInstalled)
-            ForceLog("[EDITOR-SWITCH-CAPACITY] dynamic category-list allocation hook was not installed");
 
         if (!gOpenHookInstalled)
             ForceLog("[ERROR] Game file-open hook was not installed. This executable does not match the Crashday 1.2.");
@@ -4489,7 +4409,6 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     {
         InterlockedExchange(&gShuttingDown, 1);
         RestoreIatPatches();
-        RestoreEditorCategorySwitchCapacityHook();
         RestoreNativeEditorCategoryCaptureHook();
         RestoreGameOpenHook();
         RestoreGetProcAddressHook();
