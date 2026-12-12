@@ -96,6 +96,7 @@ size_t gModCount = 0;
 volatile LONG gModsState = 0;
 HANDLE gAsiStartupEvent = nullptr;
 HANDLE gModsReadyEvent = nullptr;
+volatile LONG gAsiStartupThreadId = 0;
 bool gEnabled = true;
 bool gLogEnabled = false;
 bool gLoadAsiPlugins = true;
@@ -163,6 +164,14 @@ BYTE* gNativeCatCountLineCallSite = nullptr;
 BYTE* gNativeCatBodyOffsetCallSite = nullptr;
 BYTE* gNativeCatCloseCallSite = nullptr;
 bool gNativeCatCloseHookInstalled = false;
+BYTE gSavedEditorCategorySwitchCapacityCall[5]{};
+BYTE* gEditorCategorySwitchCapacityCallSite = nullptr;
+bool gEditorCategorySwitchCapacityHookInstalled = false;
+volatile LONG gEditorCategorySwitchCapacityHookCalls = 0;
+BYTE gSavedEditorAmbienceSwitchCapacityCall[5]{};
+BYTE* gEditorAmbienceSwitchCapacityCallSite = nullptr;
+bool gEditorAmbienceSwitchCapacityHookInstalled = false;
+volatile LONG gEditorAmbienceSwitchCapacityHookCalls = 0;
 
 class ScopedEditorCategoryMergeGuard
 {
@@ -895,6 +904,8 @@ bool ReadNativeFile(const char* path, std::vector<char>& contents)
 constexpr DWORD kGameEditorCategoryParser = 0x004DB530;
 constexpr DWORD kGameFileClose = 0x00660970;
 constexpr DWORD kGameFileTell = 0x00660A90;
+constexpr DWORD kEditorCategorySwitchCapacityCall = 0x004E56C6;
+constexpr DWORD kEditorAmbienceSwitchCapacityCall = 0x005996AD;
 constexpr DWORD kGameFileObjectTell = 0x0069AFF0;
 constexpr DWORD kGameFileOpenFlag = 0x007DF0E0;
 constexpr DWORD kGameFileHandle = 0x007DF0F4;
@@ -1081,6 +1092,50 @@ extern "C" __declspec(naked) void NativeEditorCategoryCloseCaptureHook()
     }
 }
 
+void RecordEditorCategorySwitchCapacity(int category, int capacity)
+{
+    const LONG call = InterlockedIncrement(&gEditorCategorySwitchCapacityHookCalls);
+    if (call <= 64)
+        LogMessage("[EDITOR-SWITCH-CAPACITY] call=%ld category=%d allocated=%d",
+                   call, category, capacity);
+}
+
+extern "C" __declspec(naked) void EditorCategorySwitchCapacityHook()
+{
+    __asm
+    {
+        push ebx
+        push edi
+        push ebp
+        mov eax, dword ptr [esp+70h]
+        mov eax, dword ptr [eax+4]
+        movsx edx, byte ptr [esp+74h]
+        mov ecx, 004DCA30h
+        call ecx
+        movsx edx, ax
+        cmp edx, 1
+        jge capacity_ready
+        mov edx, 1
+
+    capacity_ready:
+        mov ebx, edx
+        movsx ecx, byte ptr [esp+74h]
+        push ebx
+        push ecx
+        call RecordEditorCategorySwitchCapacity
+        add esp, 8
+        mov edx, ebx
+        mov eax, dword ptr ds:[007A9184h]
+        mov ecx, 004B2790h
+        call ecx
+        xor esi, esi
+        pop ebp
+        pop edi
+        pop ebx
+        ret
+    }
+}
+
 bool InstallNativeCallSiteHook(HMODULE exeModule, DWORD address,
                                 const BYTE expected[5], void* hook,
                                 BYTE saved[5], BYTE** installedSite,
@@ -1091,7 +1146,7 @@ bool InstallNativeCallSiteHook(HMODULE exeModule, DWORD address,
     BYTE* const site = reinterpret_cast<BYTE*>(exeModule) + (address - kPreferredImageBase);
     if (std::memcmp(site, expected, 5) != 0)
     {
-        ForceLog("[EDITOR-CAT] native parser %s callsite mismatch at 0x%08lX; capture hook disabled",
+        ForceLog("[HOOK] %s callsite mismatch at 0x%08lX; hook disabled",
                  label, address);
         return false;
     }
@@ -1099,7 +1154,7 @@ bool InstallNativeCallSiteHook(HMODULE exeModule, DWORD address,
     DWORD oldProtect = 0;
     if (!VirtualProtect(site, 5, PAGE_EXECUTE_READWRITE, &oldProtect))
     {
-        ForceLog("[EDITOR-CAT] VirtualProtect failed for native parser %s hook, error=%lu",
+        ForceLog("[HOOK] VirtualProtect failed for %s hook, error=%lu",
                  label, GetLastError());
         return false;
     }
@@ -1185,6 +1240,106 @@ void RestoreNativeEditorCategoryCaptureHook()
     RestoreNativeCallSiteHook(&gNativeCatBodyOffsetCallSite, gSavedNativeCatBodyOffsetCall);
     RestoreNativeCallSiteHook(&gNativeCatCountLineCallSite, gSavedNativeCatCountLineCall);
     gNativeCatCloseHookInstalled = false;
+}
+
+void RecordEditorAmbienceSwitchCapacity(int loadedAmbiences, int capacity)
+{
+    const LONG call = InterlockedIncrement(&gEditorAmbienceSwitchCapacityHookCalls);
+    if (call <= 64)
+        LogMessage("[EDITOR-AMBIENCE-SWITCH-CAPACITY] call=%ld loadedAmbiences=%d allocated=%d",
+                   call, loadedAmbiences, capacity);
+}
+
+extern "C" __declspec(naked) void EditorAmbienceSwitchCapacityHook()
+{
+    __asm
+    {
+        pushfd
+        pushad
+        mov eax, dword ptr [esp+1Ch]
+        mov ecx, 0042F4F0h
+        call ecx
+        mov dword ptr [esp+1Ch], eax
+
+        mov ecx, 00431600h
+        call ecx
+        movsx edi, ax
+        mov edx, edi
+        cmp edx, 1
+        jge capacity_ready
+        mov edx, 1
+
+    capacity_ready:
+        mov ebx, edx
+        push ebx
+        push edi
+        call RecordEditorAmbienceSwitchCapacity
+        add esp, 8
+        mov edx, ebx
+        mov eax, dword ptr ds:[007A934Ch]
+        mov ecx, 004B2790h
+        call ecx
+
+        popad
+        popfd
+        retn
+    }
+}
+
+bool InstallEditorAmbienceSwitchCapacityHook(HMODULE exeModule)
+{
+    if (gEditorAmbienceSwitchCapacityHookInstalled)
+        return true;
+    const BYTE expected[5] = { 0xE8, 0x3E, 0x5E, 0xE9, 0xFF };
+    if (!InstallNativeCallSiteHook(exeModule, kEditorAmbienceSwitchCapacityCall,
+                                   expected,
+                                   reinterpret_cast<void*>(&EditorAmbienceSwitchCapacityHook),
+                                   gSavedEditorAmbienceSwitchCapacityCall,
+                                   &gEditorAmbienceSwitchCapacityCallSite,
+                                   "editor-ambience-switch-capacity"))
+        return false;
+
+    gEditorAmbienceSwitchCapacityHookInstalled = true;
+    ForceLog("[EDITOR-AMBIENCE-SWITCH-CAPACITY] dynamic time-of-day allocation hook installed at 0x%08lX",
+             kEditorAmbienceSwitchCapacityCall);
+    return true;
+}
+
+void RestoreEditorAmbienceSwitchCapacityHook()
+{
+    if (!gEditorAmbienceSwitchCapacityHookInstalled && !gEditorAmbienceSwitchCapacityCallSite)
+        return;
+    RestoreNativeCallSiteHook(&gEditorAmbienceSwitchCapacityCallSite,
+                              gSavedEditorAmbienceSwitchCapacityCall);
+    gEditorAmbienceSwitchCapacityHookInstalled = false;
+}
+
+bool InstallEditorCategorySwitchCapacityHook(HMODULE exeModule)
+{
+    if (gEditorCategorySwitchCapacityHookInstalled)
+        return true;
+    const BYTE expected[5] = { 0xE8, 0xC5, 0xD0, 0xFC, 0xFF };
+    if (!InstallNativeCallSiteHook(exeModule, kEditorCategorySwitchCapacityCall,
+                                   expected,
+                                   reinterpret_cast<void*>(&EditorCategorySwitchCapacityHook),
+                                   gSavedEditorCategorySwitchCapacityCall,
+                                   &gEditorCategorySwitchCapacityCallSite,
+                                   "editor-category-switch-capacity"))
+        return false;
+
+    gEditorCategorySwitchCapacityHookInstalled = true;
+    ForceLog("[EDITOR-SWITCH-CAPACITY] dynamic category-list allocation hook installed at 0x%08lX",
+             kEditorCategorySwitchCapacityCall);
+    return true;
+}
+
+void RestoreEditorCategorySwitchCapacityHook()
+{
+    if (!gEditorCategorySwitchCapacityHookInstalled && !gEditorCategorySwitchCapacityCallSite)
+        return;
+    RestoreNativeCallSiteHook(&gEditorCategorySwitchCapacityCallSite,
+                              gSavedEditorCategorySwitchCapacityCall);
+    gEditorCategorySwitchCapacityHookInstalled = false;
 }
 
 bool InvokeNativeEditorCategoryParser(int manager[5], int categoryIndex, int fileNameString[4])
@@ -3887,6 +4042,8 @@ DWORD PatchGameImports(HMODULE exeModule)
 
 DWORD WINAPI PatchLoadedModulesThread(LPVOID)
 {
+    InterlockedExchange(&gAsiStartupThreadId, static_cast<LONG>(GetCurrentThreadId()));
+
     if (InterlockedCompareExchange(&gShuttingDown, 0, 0) != 0)
         return 0;
 
@@ -3933,9 +4090,6 @@ DWORD WINAPI PatchLoadedModulesThread(LPVOID)
     ForceLog("[IAT-EXPAND] loaded modules scanned=%lu additional imports patched=%lu", scanned, patched);
 
     LoadModAsiPlugins();
-
-    if (gAsiStartupEvent) SetEvent(gAsiStartupEvent);
-
     HANDLE postLoadSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
                                                         GetCurrentProcessId());
     if (postLoadSnapshot != INVALID_HANDLE_VALUE)
@@ -3963,6 +4117,8 @@ DWORD WINAPI PatchLoadedModulesThread(LPVOID)
     {
         ForceLog("[IAT-POST-ASI-SCAN-FAILED] CreateToolhelp32Snapshot error=%lu", GetLastError());
     }
+    if (gAsiStartupEvent)
+        SetEvent(gAsiStartupEvent);
     return 0;
 }
 
@@ -4089,9 +4245,21 @@ extern "C" char* __cdecl ResolveReadOverride(const char* filename, const char* m
             if (*q == '\\' || *q == '/') leaf = q + 1;
         if (_stricmp(leaf, "crshpath.ini") == 0)
         {
-            DWORD result = WaitForSingleObject(gAsiStartupEvent, 15000);
-            if (result != WAIT_OBJECT_0)
-                ForceLog("[ASI-STARTUP-WAIT-FAILED] result=%lu", result);
+            const DWORD startupThreadId = static_cast<DWORD>(
+                InterlockedCompareExchange(&gAsiStartupThreadId, 0, 0));
+            if (startupThreadId != GetCurrentThreadId())
+            {
+                const DWORD result = WaitForSingleObject(gAsiStartupEvent, 30000);
+                if (result != WAIT_OBJECT_0)
+                    ForceLog("[ASI-STARTUP-WAIT-FAILED] result=%lu worker=%lu state=%ld",
+                             result, startupThreadId,
+                             InterlockedCompareExchange(&gModsState, 0, 0));
+            }
+            else
+            {
+                LogMessage("[ASI-STARTUP-WAIT-SKIPPED] request=%s reason=loader-thread",
+                           filename);
+            }
         }
     }
 
@@ -4355,13 +4523,22 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 
         gAsiStartupEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
         if (!gAsiStartupEvent)
-            ForceLog("[ERROR] %lu", GetLastError());
-
+            ForceLog("[ERROR] failed to create ASI startup event: %lu", GetLastError());
+        gModsReadyEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (!gModsReadyEvent)
+            ForceLog("[ERROR] failed to create mods-ready event: %lu; early opens will use polling",
+                     GetLastError());
         HMODULE exeModule = GetModuleHandleA(nullptr);
         gOpenHookInstalled = InstallGameOpenHook(exeModule);
         const bool nativeCatCaptureInstalled = InstallNativeEditorCategoryCaptureHook(exeModule);
         if (!nativeCatCaptureInstalled)
             ForceLog("[EDITOR-CAT] full native parser framing is unavailable for this executable");
+        const bool editorSwitchCapacityInstalled = InstallEditorCategorySwitchCapacityHook(exeModule);
+        if (!editorSwitchCapacityInstalled)
+            ForceLog("[EDITOR-SWITCH-CAPACITY] dynamic category-list allocation hook was not installed");
+        const bool editorAmbienceSwitchCapacityInstalled = InstallEditorAmbienceSwitchCapacityHook(exeModule);
+        if (!editorAmbienceSwitchCapacityInstalled)
+            ForceLog("[EDITOR-AMBIENCE-SWITCH-CAPACITY] dynamic time-of-day allocation hook was not installed");
 
         if (!gOpenHookInstalled)
             ForceLog("[ERROR] Game file-open hook was not installed. This executable does not match the Crashday 1.2.");
@@ -4377,15 +4554,20 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         if (!InstallGetProcAddressHook())
             ForceLog("[WARN] Dynamic GetProcAddress interception is unavailable.");
 
-        gModsReadyEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-        if (!gModsReadyEvent)
-            ForceLog("[ERROR] %lu; early opens may use stock files", GetLastError());
-
         HANDLE scanThread = CreateThread(nullptr, 0, PatchLoadedModulesThread, nullptr, 0, nullptr);
         if (scanThread)
+        {
             CloseHandle(scanThread);
+        }
         else
-            ForceLog("[ERROR] unable to start module import scan, error=%lu", GetLastError());
+        {
+            const DWORD error = GetLastError();
+            ForceLog("[ERROR] unable to start module import scan, error=%lu; using stock file resolution",
+                     error);
+            InterlockedExchange(&gModsState, 2);
+            if (gModsReadyEvent) SetEvent(gModsReadyEvent);
+            if (gAsiStartupEvent) SetEvent(gAsiStartupEvent);
+        }
     }
     else if (reason == DLL_THREAD_DETACH)
     {
@@ -4409,6 +4591,8 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     {
         InterlockedExchange(&gShuttingDown, 1);
         RestoreIatPatches();
+        RestoreEditorAmbienceSwitchCapacityHook();
+        RestoreEditorCategorySwitchCapacityHook();
         RestoreNativeEditorCategoryCaptureHook();
         RestoreGameOpenHook();
         RestoreGetProcAddressHook();
